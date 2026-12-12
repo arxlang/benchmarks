@@ -29,7 +29,18 @@ python harness/bench.py list
 python harness/bench.py check fibonacci     # build and verify outputs
 python harness/bench.py run fibonacci       # verify, then time
 python harness/bench.py report              # markdown tables from the latest complete run
+python harness/bench.py compare            # compare the latest two complete runs
+python harness/bench.py compare /path/to/base /path/to/candidate
+python harness/bench.py compare --lang arx
+python harness/bench.py compare --metric net
+python harness/bench.py compare /path/to/base /path/to/candidate --threshold 5
 ```
+
+`compare` accepts two run directories or automatically selects the latest two complete runs.
+Use `--lang` to filter by implementation family, `--case` to select a case, and `--metric net`
+to subtract each run's startup baseline. `--threshold` reports a regression and exits with status
+1 when a candidate is slower by more than the given percentage. Comparability warnings are
+non-blocking; inspect them before interpreting results.
 
 ## Requirements
 
@@ -71,8 +82,8 @@ if it finds one. Tested on macOS arm64 only.
    program per language is timed as the start-up baseline.
 4. **Record.** Raw JSON and `environment.json` are written to a hidden `.<name>.partial` directory.
    Only if every case succeeded is `complete.json` added and the directory renamed to its final
-   name. A failed or interrupted run leaves no result, and `report` ignores incomplete runs. The
-   latest run is chosen by its recorded timestamp, not by directory name.
+   name. A failed or interrupted run leaves no result, and `report` and `compare` ignore incomplete
+   runs. The latest run is chosen by its recorded timestamp, not by directory name.
 
 ### Why these baselines
 
@@ -102,7 +113,11 @@ hyperfine measures whole-process wall-clock time. As a result:
 - JIT compilation (Java, Julia, Numba) cannot be separated from steady-state execution.
 - There are no hardware counters (instructions, cache or branch misses).
 - There is no CPU pinning or frequency control.
-- Statistics are descriptive (median, min, stddev); there is no regression detection across versions.
+- Statistics are descriptive (median, min, stddev). `compare` reports per-case differences,
+  warns when run environments differ, and can flag changes beyond an optional percentage
+  threshold. It does not compensate for machine or workload drift. Shared CI runners can vary by
+  roughly 10–30%, so choose thresholds carefully and prefer comparable machines, toolchains, and
+  non-quick runs before treating a flagged difference as a regression.
 
 ## Adding a benchmark
 
@@ -149,6 +164,7 @@ the completed run locally:
 
 ```bash
 python harness/bench.py report /path/to/downloaded/run
+python harness/bench.py compare /path/to/base /path/to/candidate
 ```
 
 ## Tests

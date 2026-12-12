@@ -73,11 +73,15 @@ def write_hyperfine_2(path, rows):
     path.write_text(json.dumps(payload) + "\n")
 
 
-def make_run(root, version, case_rows, baseline_rows, memory=True):
-    run = root / f"2026-11-14T000000Z_{version}"
-    run.mkdir()
-    suite = run / "fake"
-    suite.mkdir()
+def make_run(
+    root,
+    version,
+    case_rows,
+    baseline_rows,
+    memory=True,
+    env_overrides=None,
+    complete_overrides=None,
+):
     environment = {
         "timestamp_utc": "2026-11-14T000000Z",
         "date": "2026-11-14",
@@ -89,20 +93,59 @@ def make_run(root, version, case_rows, baseline_rows, memory=True):
         "os": "test",
         "cpu": "test",
     }
+    environment.update(env_overrides or {})
+    run = root / f"{environment['timestamp_utc']}_{version}"
+    run.mkdir()
     (run / "environment.json").write_text(json.dumps(environment) + "\n")
-    (run / "complete.json").write_text(json.dumps({
+
+    if isinstance(case_rows, dict):
+        cases = []
+        for key, rows in case_rows.items():
+            if isinstance(key, tuple) and len(key) == 2:
+                suite_name, case_id = key
+            else:
+                suite_name, separator, case_id = str(key).partition("/")
+                if not separator:
+                    case_id = suite_name
+                    suite_name = "fake"
+            cases.append((str(suite_name), str(case_id), rows))
+    else:
+        cases = [("fake", "case", case_rows)]
+
+    labels = set()
+    for suite_name, case_id, rows in cases:
+        suite = run / suite_name
+        suite.mkdir(parents=True, exist_ok=True)
+        case_path = suite / f"{case_id}.json"
+        if version == "1.x":
+            write_hyperfine_1(case_path, rows)
+        else:
+            write_hyperfine_2(case_path, rows)
+        labels.update(row.get("name") or row["command"] for row in rows)
+
+    complete = {
         "schema_version": 1,
         "status": "complete",
+        "finished_utc": environment["timestamp_utc"],
         "timestamp_utc": environment["timestamp_utc"],
-    }) + "\n")
-    if version == "1.x":
-        write_hyperfine_1(run / "_baseline.json", baseline_rows)
-        write_hyperfine_1(suite / "case.json", case_rows)
-    else:
-        write_hyperfine_2(run / "_baseline.json", baseline_rows)
-        write_hyperfine_2(suite / "case.json", case_rows)
+        "cases": [f"{suite}/{case}" for suite, case, _ in cases],
+        "labels": sorted(labels),
+        "quick": False,
+    }
+    complete.update(complete_overrides or {})
+    (run / "complete.json").write_text(json.dumps(complete) + "\n")
+
+    baseline_path = run / "_baseline.json"
+    if baseline_rows is not None:
+        if version == "1.x":
+            write_hyperfine_1(baseline_path, baseline_rows)
+        else:
+            write_hyperfine_2(baseline_path, baseline_rows)
     if not memory:
-        for path in (run / "_baseline.json", suite / "case.json"):
+        paths = [run / suite / f"{case}.json" for suite, case, _ in cases]
+        if baseline_path.is_file():
+            paths.append(baseline_path)
+        for path in paths:
             data = json.loads(path.read_text())
             for result in data["results"]:
                 result.pop("memory_usage_byte", None)

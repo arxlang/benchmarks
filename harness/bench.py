@@ -13,7 +13,9 @@ hyperfine and the toolchains of the languages being run.
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import math
 import os
 import platform
 import shlex
@@ -22,6 +24,7 @@ import statistics
 import subprocess
 import sys
 import tomllib
+from contextlib import redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -468,14 +471,19 @@ def run_timestamp(d: Path) -> str:
         f = d / fname
         if f.exists():
             try:
-                v = json.loads(f.read_text()).get(key)
-            except json.JSONDecodeError:
+                data = json.loads(f.read_text())
+                v = data.get(key) if isinstance(data, dict) else None
+            except (OSError, UnicodeError, json.JSONDecodeError):
                 v = None
             if v:
                 return v
     env = d / "environment.json"
     if env.exists():  # runs made before timestamps were recorded only have a date
-        date = json.loads(env.read_text()).get("date", "")
+        try:
+            data = json.loads(env.read_text())
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return ""
+        date = data.get("date", "") if isinstance(data, dict) else ""
         return f"{date}T000000Z" if date else ""
     return ""
 
@@ -487,20 +495,129 @@ def is_complete(d: Path) -> bool:
     marker = d / "complete.json"
     if marker.exists():
         try:
-            return json.loads(marker.read_text()).get("status") == "complete"
-        except json.JSONDecodeError:
+            data = json.loads(marker.read_text())
+            return isinstance(data, dict) and data.get("status") == "complete"
+        except (OSError, UnicodeError, json.JSONDecodeError):
             return False
     return False
+
+
+def complete_runs(root: Path = RESULTS) -> list[Path]:
+    """Return complete direct child runs in ascending recorded timestamp order."""
+    return sorted(
+        (p for p in root.glob("*") if p.is_dir() and is_complete(p)),
+        key=lambda d: (run_timestamp(d), d.name),
+    )
+
+
+def _read_json_object(path: Path, description: str) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, UnicodeError, json.JSONDecodeError) as err:
+        sys.exit(f"could not read {description} {path}: {err}")
+    if not isinstance(data, dict):
+        sys.exit(f"invalid {description} {path}: expected a JSON object")
+    return data
+
+
+def _load_result_rows(path: Path) -> list[dict]:
+    payload = _read_json_object(path, "result JSON")
+    results = payload.get("results")
+    if not isinstance(results, list) or not results:
+        sys.exit(f"invalid result JSON {path}: expected a non-empty results list")
+
+    parsed = []
+    labels = set()
+    for index, row in enumerate(results, start=1):
+        if not isinstance(row, dict):
+            sys.exit(f"invalid result JSON {path}: result {index} is not an object")
+        try:
+            label, median, minimum, stddev, memory = parse_row(row)
+        except (KeyError, TypeError, ValueError, OverflowError) as err:
+            sys.exit(f"invalid result JSON {path}: could not parse result {index}: {err}")
+        values = (median, minimum, stddev)
+        if (
+            not isinstance(label, str)
+            or not label.strip()
+            or any(
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                for value in values
+            )
+        ):
+            sys.exit(f"invalid result JSON {path}: result {index} has invalid values")
+        try:
+            finite = all(math.isfinite(value) for value in values)
+            if memory is not None:
+                finite = finite and math.isfinite(memory)
+        except (OverflowError, TypeError):
+            finite = False
+        if not finite:
+            sys.exit(f"invalid result JSON {path}: result {index} has non-finite values")
+        if median < 0:
+            sys.exit(f"invalid result JSON {path}: result {index} has a negative median")
+        if label in labels:
+            sys.exit(f"invalid result JSON {path}: duplicate label {label!r}")
+        labels.add(label)
+        parsed.append({
+            "label": label,
+            "median": median,
+            "min": minimum,
+            "stddev": stddev,
+            "memory": memory,
+        })
+    return parsed
+
+
+def load_run(d: Path) -> dict:
+    """Load a completed run and parse its optional baseline and case result rows."""
+    if not is_complete(d):
+        sys.exit(f"{d} is not a complete run (no complete.json); refusing to compare it")
+
+    environment = _read_json_object(d / "environment.json", "environment JSON")
+    complete = _read_json_object(d / "complete.json", "completion JSON")
+    baseline_path = d / "_baseline.json"
+    baseline_rows = _load_result_rows(baseline_path) if baseline_path.is_file() else None
+    baselines = (
+        {family(row["label"]): row["median"] for row in baseline_rows}
+        if baseline_rows is not None
+        else {}
+    )
+
+    cases = {}
+    for suite_dir in sorted(
+        (p for p in d.iterdir() if p.is_dir() and not p.name.startswith("."))
+    ):
+        for result_path in sorted(
+            (
+                p for p in suite_dir.iterdir()
+                if p.is_file()
+                and p.suffix == ".json"
+                and not p.name.startswith(".")
+                and p.name != "_baseline.json"
+            ),
+            key=lambda p: p.stem,
+        ):
+            cases[(suite_dir.name, result_path.stem)] = _load_result_rows(result_path)
+
+    return {
+        "directory": d,
+        "environment": environment,
+        "complete": complete,
+        "baseline_present": baseline_rows is not None,
+        "baselines": baselines,
+        "cases": cases,
+    }
 
 
 def cmd_report(args) -> None:
     if args.dir:
         d = Path(args.dir)
     else:
-        runs = [p for p in RESULTS.glob("*") if is_complete(p)]
+        runs = complete_runs(RESULTS)
         if not runs:
             sys.exit("no complete results found")
-        d = max(runs, key=run_timestamp)
+        d = runs[-1]
     if not is_complete(d):
         sys.exit(f"{d} is not a complete run (no complete.json); refusing to report it")
     env = json.loads((d / "environment.json").read_text())
@@ -541,6 +658,357 @@ def cmd_report(args) -> None:
             print()
 
 
+def _display_value(value: object) -> str:
+    if value is None or value == "":
+        return "-"
+    if isinstance(value, bool):
+        return str(value).lower()
+    return str(value)
+
+
+def _run_display_timestamp(run: dict) -> str:
+    environment = run["environment"]
+    complete = run["complete"]
+    return (
+        complete.get("timestamp_utc")
+        or environment.get("timestamp_utc")
+        or run_timestamp(run["directory"])
+    )
+
+
+def _compare_environment(base: dict, candidate: dict, metric: str) -> list[str]:
+    base_env = base["environment"]
+    candidate_env = candidate["environment"]
+    fields = [
+        ("directory", base["directory"].name, candidate["directory"].name),
+        ("timestamp", _run_display_timestamp(base), _run_display_timestamp(candidate)),
+        ("arx", base_env.get("arx"), candidate_env.get("arx")),
+        ("arx_commit", base_env.get("arx_commit"), candidate_env.get("arx_commit")),
+    ]
+    if base_env.get("arx_install") or candidate_env.get("arx_install"):
+        fields.append(
+            (
+                "arx_install",
+                base_env.get("arx_install"),
+                candidate_env.get("arx_install"),
+            )
+        )
+    fields.extend(
+        [
+            ("os", base_env.get("os"), candidate_env.get("os")),
+            ("machine", base_env.get("machine"), candidate_env.get("machine")),
+            ("cpu", base_env.get("cpu"), candidate_env.get("cpu")),
+            ("cpu_count", base_env.get("cpu_count"), candidate_env.get("cpu_count")),
+            ("clang", base_env.get("clang"), candidate_env.get("clang")),
+            ("hyperfine", base_env.get("hyperfine"), candidate_env.get("hyperfine")),
+            (
+                "harness_commit",
+                base_env.get("harness_commit"),
+                candidate_env.get("harness_commit"),
+            ),
+            (
+                "harness_dirty",
+                base_env.get("harness_dirty"),
+                candidate_env.get("harness_dirty"),
+            ),
+            ("quick", base["complete"].get("quick"), candidate["complete"].get("quick")),
+        ]
+    )
+
+    warnings = []
+    for field in ("cpu", "cpu_count", "os", "machine"):
+        if base_env.get(field) != candidate_env.get(field):
+            warnings.append(f"Warning: {field} differs between runs.")
+    if base_env.get("harness_commit") != candidate_env.get("harness_commit"):
+        warnings.append("Warning: harness_commit differs between runs.")
+    if base_env.get("harness_dirty") is True or candidate_env.get("harness_dirty") is True:
+        warnings.append("Warning: at least one run has harness_dirty: true.")
+    if base["complete"].get("quick") is True or candidate["complete"].get("quick") is True:
+        warnings.append("Warning: at least one run is a quick run.")
+    if base_env.get("hyperfine") != candidate_env.get("hyperfine"):
+        warnings.append("Warning: Hyperfine versions differ between runs.")
+    if metric == "net":
+        if not base["baseline_present"]:
+            warnings.append(
+                "Warning: base run is missing _baseline.json; net values may be unavailable."
+            )
+        if not candidate["baseline_present"]:
+            warnings.append(
+                "Warning: candidate run is missing _baseline.json; net values may be unavailable."
+            )
+
+    print("| field | base | candidate |")
+    print("|---|---|---|")
+    for field, base_value, candidate_value in fields:
+        print(
+            f"| {field} | {_display_value(base_value)} | "
+            f"{_display_value(candidate_value)} |"
+        )
+    return warnings
+
+
+def _filtered_case_rows(rows: list[dict], languages: set[str] | None) -> list[dict]:
+    if languages is None:
+        return rows
+    return [
+        row for row in rows
+        if {
+            row["label"],
+            family(row["label"]),
+            row["label"].split("-", 1)[0],
+        } & languages
+    ]
+
+
+def _effective_time(run: dict, row: dict, metric: str) -> float | None:
+    if metric == "wall":
+        return row["median"]
+    baseline = run["baselines"].get(family(row["label"]))
+    if baseline is None:
+        return None
+    return max(row["median"] - baseline, 0.0)
+
+
+def _format_seconds(value: float | None) -> str:
+    if value is None:
+        return "-"
+    return f"{0.0 if value == 0 else value:.4f}"
+
+
+def _format_memory(value: float) -> str:
+    return f"{0.0 if value == 0 else value:.1f}"
+
+
+def _signed_fixed(value: float, digits: int, suffix: str = "") -> str:
+    rounded = round(value, digits)
+    if rounded == 0:
+        rounded = 0.0
+    return f"{rounded:+.{digits}f}{suffix}"
+
+
+def cmd_compare(args) -> None:
+    threshold = args.threshold
+    if threshold is not None and (not math.isfinite(threshold) or threshold < 0):
+        sys.exit("--threshold must be finite and greater than or equal to 0")
+
+    if bool(args.base) != bool(args.candidate):
+        sys.exit("provide both base and candidate directories, or neither")
+    if args.base and args.candidate:
+        base_path, candidate_path = Path(args.base), Path(args.candidate)
+    else:
+        runs = complete_runs(RESULTS)
+        if len(runs) < 2:
+            sys.exit(
+                "compare needs at least two complete runs; provide both directories "
+                "or run benchmarks"
+            )
+        base_path, candidate_path = runs[-2:]
+
+    base = load_run(base_path)
+    candidate = load_run(candidate_path)
+    metric = args.metric
+    languages = (
+        {part.strip() for part in args.lang.split(",") if part.strip()}
+        if args.lang
+        else None
+    )
+
+    case_keys = sorted(set(base["cases"]) | set(candidate["cases"]))
+    if args.case:
+        case_keys = [
+            key for key in case_keys
+            if args.case in {key[1], f"{key[0]}/{key[1]}"}
+        ]
+
+    case_plans = []
+    for key in case_keys:
+        base_rows = _filtered_case_rows(base["cases"].get(key, []), languages)
+        candidate_rows = _filtered_case_rows(candidate["cases"].get(key, []), languages)
+        if base_rows or candidate_rows:
+            case_plans.append((key, base_rows, candidate_rows))
+    if not case_plans:
+        sys.exit("no cases or implementations match the compare filters")
+
+    print("# Benchmark comparison\n")
+    print("## Environment\n")
+    environment_output = io.StringIO()
+    with redirect_stdout(environment_output):
+        warnings = _compare_environment(base, candidate, metric)
+
+    matched_count = 0
+    unmatched_count = 0
+    no_baseline_count = 0
+    regressions = []
+    missing_baseline_warnings = set()
+    if threshold is None:
+        counts = {"faster": 0, "slower": 0, "same": 0}
+    else:
+        counts = {"improved": 0, "ok": 0, "regressed": 0, "n/a": 0}
+
+    case_output = io.StringIO()
+    with redirect_stdout(case_output):
+        for (suite, case_id), base_rows, candidate_rows in case_plans:
+            key = (suite, case_id)
+            case_name = f"{suite}/{case_id}"
+            print(f"\n## {case_name}\n")
+            if key not in base["cases"]:
+                print("only in candidate\n")
+                unmatched_count += len(candidate_rows)
+                continue
+            if key not in candidate["cases"]:
+                print("only in base\n")
+                unmatched_count += len(base_rows)
+                continue
+
+            base_by_label = {row["label"]: row for row in base_rows}
+            candidate_by_label = {row["label"]: row for row in candidate_rows}
+            labels = list(base_by_label)
+            labels.extend(label for label in candidate_by_label if label not in base_by_label)
+            has_memory = any(
+                row["memory"] is not None
+                for row in (*base_rows, *candidate_rows)
+            )
+            headers = ["impl", "base (s)", "candidate (s)", "delta (s)", "change", "ratio"]
+            if has_memory:
+                headers.append("mem (MiB)")
+            headers.append("status")
+            print("| " + " | ".join(headers) + " |")
+            print("|" + "---|" * len(headers))
+
+            for label in labels:
+                base_row = base_by_label.get(label)
+                candidate_row = candidate_by_label.get(label)
+                if base_row is None or candidate_row is None:
+                    status = "only in candidate" if base_row is None else "only in base"
+                    unmatched_count += 1
+                    available_run = candidate if base_row is None else base
+                    available_row = candidate_row if base_row is None else base_row
+                    available_value = _effective_time(available_run, available_row, metric)
+                    base_text = _format_seconds(available_value) if base_row else "-"
+                    candidate_text = _format_seconds(available_value) if candidate_row else "-"
+                    values = [label, base_text, candidate_text, "-", "-", "-"]
+                    if has_memory:
+                        values.append("-")
+                    values.append(status)
+                    print("| " + " | ".join(values) + " |")
+                    continue
+
+                matched_count += 1
+                base_value = _effective_time(base, base_row, metric)
+                candidate_value = _effective_time(candidate, candidate_row, metric)
+                if base_value is None or candidate_value is None:
+                    no_baseline_count += 1
+                    for side, run in (("base", base), ("candidate", candidate)):
+                        if not run["baseline_present"]:
+                            continue
+                        baseline_family = family(label)
+                        if baseline_family not in run["baselines"]:
+                            warning_key = (side, baseline_family)
+                            if warning_key not in missing_baseline_warnings:
+                                warnings.append(
+                                    f"Warning: {side} has no startup baseline for "
+                                    f"family {baseline_family!r}."
+                                )
+                                missing_baseline_warnings.add(warning_key)
+                    delta_text = change_text = ratio_text = "-"
+                    status = "no baseline"
+                else:
+                    delta = candidate_value - base_value
+                    delta_text = _signed_fixed(delta, 4)
+                    if base_value == 0.0:
+                        change_text = ratio_text = "-"
+                        if threshold is None:
+                            status = (
+                                "faster" if candidate_value < base_value
+                                else "slower" if candidate_value > base_value
+                                else "same"
+                            )
+                            counts[status] += 1
+                        elif candidate_value == 0.0:
+                            status = "ok"
+                            counts[status] += 1
+                        else:
+                            status = "n/a"
+                            counts["n/a"] += 1
+                            warnings.append(
+                                f"Warning: percentage change is undefined for zero base "
+                                f"value for {case_name} ({label})."
+                            )
+                    else:
+                        percent = delta / base_value * 100
+                        percent = 0.0 if percent == 0 else percent
+                        change_text = _signed_fixed(percent, 1, "%")
+                        ratio_text = f"{candidate_value / base_value:.2f}x"
+                        if threshold is None:
+                            status = (
+                                "faster" if candidate_value < base_value
+                                else "slower" if candidate_value > base_value
+                                else "same"
+                            )
+                            counts[status] += 1
+                        elif percent > threshold:
+                            status = "REGRESSION"
+                            counts["regressed"] += 1
+                            regressions.append((case_name, label, percent))
+                        elif percent < -threshold:
+                            status = "improved"
+                            counts["improved"] += 1
+                        else:
+                            status = "ok"
+                            counts["ok"] += 1
+
+                values = [
+                    label,
+                    _format_seconds(base_value),
+                    _format_seconds(candidate_value),
+                    delta_text,
+                    change_text,
+                    ratio_text,
+                ]
+                if has_memory:
+                    base_memory = base_row["memory"]
+                    candidate_memory = candidate_row["memory"]
+                    if base_memory is None or candidate_memory is None:
+                        memory_text = "-"
+                    else:
+                        memory_delta = candidate_memory - base_memory
+                        memory_text = (
+                            f"{_format_memory(base_memory)} -> {_format_memory(candidate_memory)} "
+                            f"({_signed_fixed(memory_delta, 1)})"
+                        )
+                    values.append(memory_text)
+                values.append(status)
+                print("| " + " | ".join(values) + " |")
+
+    print(environment_output.getvalue(), end="")
+    if warnings:
+        print("\n## Warnings\n")
+        for warning in warnings:
+            print(warning)
+    print(case_output.getvalue(), end="")
+
+    print("\n### Summary\n")
+    print(f"- matched: {matched_count}")
+    if threshold is None:
+        print(
+            f"- faster: {counts['faster']}; slower: {counts['slower']}; "
+            f"same: {counts['same']}"
+        )
+    else:
+        print(
+            f"- improved: {counts['improved']}; ok: {counts['ok']}; "
+            f"regressed: {counts['regressed']}; n/a: {counts['n/a']}"
+        )
+    print(f"- unmatched: {unmatched_count}")
+    if no_baseline_count:
+        print(f"- no baseline: {no_baseline_count}")
+    if regressions:
+        print("- regressions:")
+        for case_name, label, percent in regressions:
+            print(f"  - {case_name} ({label}): {percent:+.1f}%")
+        raise SystemExit(1)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
@@ -557,6 +1025,17 @@ def main() -> None:
     r = sub.add_parser("report")
     r.add_argument("dir", nargs="?")
     r.set_defaults(fn=cmd_report)
+    c = sub.add_parser("compare")
+    c.add_argument("base", nargs="?")
+    c.add_argument("candidate", nargs="?")
+    c.add_argument("--metric", choices=("wall", "net"), default="wall")
+    c.add_argument(
+        "--lang",
+        help="comma-separated languages, implementation labels, or families",
+    )
+    c.add_argument("--case", help="case ID or suite/case ID")
+    c.add_argument("--threshold", type=float, help="percent slower allowed before flagging a regression")
+    c.set_defaults(fn=cmd_compare)
     args = p.parse_args()
     args.fn(args)
 
